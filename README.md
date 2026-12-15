@@ -4,6 +4,8 @@
 
 It listens for the discovery packets the devices announce (the same ones N-Able uses) and asks devices for their status with the N-Series Direct Control API command `getStatus`. It reads from devices but never changes anything on them.
 
+![svsidiscover discovering N-Series encoders, decoders and an audio transceiver on another subnet with getStatus](screenshot.png)
+
 ## Getting started
 
 The tool needs Python 3.9 or later and nothing else: it uses only the Python standard library, so there is nothing to install. Run it from the directory that contains `svsidiscover.py`:
