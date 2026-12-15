@@ -1,6 +1,6 @@
-# svsidiscover: AMX SVSI N-Series Discovery Tool
+# svsidiscover: Discovery Tool for AMX SVSI by HARMAN
 
-`svsidiscover.py` finds AMX SVSI N-Series encoders and decoders on the network and keeps a live log of them: when each device is discovered, when its details change, and when it stops responding.
+`svsidiscover.py` finds N-Series encoders and decoders from AMX SVSI by HARMAN on the network and keeps a live log of them: when each device is discovered, when its details change, and when it stops responding.
 
 It listens for the discovery packets the devices announce (the same ones N-Able uses) and asks devices for their status with the N-Series Direct Control API command `getStatus`. It reads from devices but never changes anything on them.
 
@@ -21,7 +21,7 @@ Press **Enter** at any time to list the devices currently responding, and **Ctrl
 ## Reading the output
 
 ```text
-Discovering SVSI N-Series devices...
+Discovering AMX SVSI by HARMAN devices...
   Local:     announcements to 239.254.12.16:50019 on 172.16.1.85 on en0 (172.16.1.0/24)
   Interval:  10s between rounds
 Enter to list devices, Ctrl+C to quit

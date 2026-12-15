@@ -625,7 +625,7 @@ def scope_lines(discovery, target_specs=()):
         local = f"announcements to {ANNOUNCE_GROUP}:{ANNOUNCE_PORT} on {local}"
     else:
         local = "off (--no-local)"
-    lines = ["Discovering SVSI N-Series devices...", f"  Local:     {local}"]
+    lines = ["Discovering AMX SVSI by HARMAN devices...", f"  Local:     {local}"]
     if target_specs:
         count = len(discovery.targets)
         lines.append(
