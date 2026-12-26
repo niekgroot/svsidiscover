@@ -6,35 +6,34 @@ Discovers AMX SVSI N-Series devices (encoders, decoders) continuously in the
 background and logs them as they are discovered (+), change (~) or are
 disconnected (-, no longer seen). Press Enter to list the devices currently
 responding. With --timestamps, each live event line starts with the date and
-time, as in the log file. Every event is also written, with a timestamp, to a
-log file under logs/.
+time. With --log, every event is also written, with a timestamp, to a log
+file. --columns chooses the columns shown; lines wider than the window are cut
+at its edge unless --wrap.
 
 Can also be imported as a module (Discovery, list_once).
 
-Two sources, both read-only:
+Two sources, both read-only, as N-Able uses them:
 
   Announcements (local networks): N-Series devices send discovery packets to
             their discoveryIP:discoveryPort, 239.254.12.16:50019 by default,
             every discoveryIntervalSec (10 s by default), as long as
-            enableDiscoveryPackets is on. This is how N-Able finds them. The
-            tool joins that multicast group on every interface and listens.
-            Nothing is sent.
+            enableDiscoveryPackets is on. The tool joins that multicast group
+            on every interface and listens.
 
-  getStatus (--target addresses): the N-Series Direct Control API on
-            TCP 50002:
+  getStatus (--target addresses, and announcing devices whose announcement
+            doesn't carry their status): a UDP datagram to port 50001:
               getStatus\\r
-            The reply is key:value fields separated by \\r, the first being
-            the device type and serial number:
+            The reply, from port 50001 to the port the request came from, is
+            key:value fields separated by \\r, the first being the device type
+            and serial number:
               SVSI_TXGEN2:N2612S15601302819\\rNAME:...\\rMAC:...\\rIP:...\\r...
             (SVSI_TXGEN2 for an encoder, SVSI_RXGEN2 for a decoder.)
 
-Port 50002 accepts one connection at a time and refuses others until it is
-closed, so a control system that keeps a connection open blocks getStatus.
-To keep out of its way, getStatus is only used for --target addresses and
-for announcing devices whose announcement doesn't carry their status; each
-connection is closed as soon as the reply has arrived. A known device that
-refuses the connection is shown as "port busy", and reported disconnected if
-it keeps refusing for EXPIRE_ROUNDS rounds.
+TCP port 50002 (the control port, one connection at a time) is never used,
+so control systems holding it are not affected.
+
+When a network interface connects, disconnects or changes address, the
+announcement listener is re-opened for the network as it is then.
 
 Usage:
   python3 svsidiscover.py                 # discover continuously
@@ -42,6 +41,8 @@ Usage:
   python3 svsidiscover.py --target 172.16.3.1-254,172.16.2.12   # also other subnets/units
   python3 svsidiscover.py --target 172.16.3.0/24 --interval 30  # larger systems
   python3 svsidiscover.py --target 172.16.3.0/24 --no-local     # remote site only
+  python3 svsidiscover.py --columns ip,name,model,stream        # fewer columns, for a narrow window
+  python3 svsidiscover.py --log                 # also write a log file, under logs/ here
 """
 
 import argparse
@@ -50,6 +51,7 @@ import ctypes.util
 import ipaddress
 import logging
 import re
+import shutil
 import socket
 import struct
 import sys
@@ -63,13 +65,13 @@ try:
 except ImportError:
     readline = None
 
-# Direct Control API.
-API_PORT = 50002
+# getStatus over UDP, as N-Able sends it.
+STATUS_PORT = 50001
 STATUS_REQUEST = b"getStatus\r"
-CONNECT_TIMEOUT_S = 2   # per --target address; unused addresses in a range time out
-REPLY_TIMEOUT_S = 3     # for the first bytes of the reply
-REPLY_IDLE_S = 0.3      # the reply has no end marker: done once the device goes quiet
-POLL_WORKERS = 64       # getStatus connections in parallel
+
+# Pacing for large --target ranges: pause briefly after every SEND_BURST requests.
+SEND_BURST = 64
+SEND_PAUSE_S = 0.002
 
 # Discovery announcements (factory defaults: discoveryIP, discoveryPort,
 # discoveryIntervalSec in getStatus).
@@ -91,7 +93,7 @@ EXPIRE_GRACE_S = 2
 MAX_TARGETS = 65536
 
 # Fields reported as changes ("~" notices).
-WATCHED_FIELDS = ("NAME", "model", "type", "MAC", "serial", "firmware", "IPMODE", "STREAM", "busy")
+WATCHED_FIELDS = ("NAME", "model", "type", "MAC", "serial", "firmware", "IPMODE", "STREAM", "PLAYMODE")
 
 LOG_DIR = Path(__file__).parent / "logs"
 
@@ -170,6 +172,29 @@ def describe_interface(name, address, network):
     return text
 
 
+def listen_interfaces():
+    """local_interfaces(), or just the default interface if they can't be
+    listed; none if there is no network at all."""
+    try:
+        interfaces = local_interfaces()
+    except (OSError, AttributeError, ValueError) as exc:
+        logging.warning("Cannot list network interfaces (%s); listening on the default one", exc)
+        return [(None, "0.0.0.0", None)]
+    if not interfaces:
+        logging.info("No network interface to listen on")
+    return interfaces
+
+
+def network_state():
+    """What the announcement listener depends on: the local interfaces and
+    their addresses. Compared every round to notice interfaces connecting,
+    disconnecting or changing address. None if they can't be listed."""
+    try:
+        return frozenset(local_interfaces())
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
 # ----------------------------------------------------------------------
 # SVSI status
 # ----------------------------------------------------------------------
@@ -218,31 +243,6 @@ def parse_status(data):
     return info
 
 
-def get_status(ip):
-    """getStatus over TCP 50002: the parsed reply, or None if the device
-    answered with something that isn't one. Raises OSError if it can't be
-    reached, ConnectionRefusedError if the port refused (busy, or not an
-    N-Series device)."""
-    with socket.create_connection((ip, API_PORT), timeout=CONNECT_TIMEOUT_S) as sock:
-        sock.sendall(STATUS_REQUEST)
-        sock.settimeout(REPLY_TIMEOUT_S)
-        chunks = []
-        while True:
-            try:
-                chunk = sock.recv(65535)
-            except socket.timeout:
-                if chunks:
-                    break  # quiet: the reply is complete
-                raise
-            if not chunk:
-                break
-            chunks.append(chunk)
-            sock.settimeout(REPLY_IDLE_S)
-    if not chunks:
-        raise ConnectionError("connection closed without a reply")
-    return parse_status(b"".join(chunks))
-
-
 def open_announce_listener(interfaces):
     """A UDP socket on the discovery port, joined to the announcement group on
     every interface. Other listeners (N-Able) receive the announcements too."""
@@ -277,49 +277,90 @@ def open_announce_listener(interfaces):
 
 
 class Discovery:
-    """Listens for announcements and polls --target addresses with getStatus
+    """Listens for announcements and sends getStatus to --target addresses
     in rounds, pausing between them, and tracks the devices found.
 
     Each device keeps the number it was first given, so numbers never shift
     while someone is typing one. on_event(kind, number, info, changes) is
     called with kind "+" (discovered), "~" (changed) or "-" (disconnected).
+    on_network() is called after the announcement listener was re-opened
+    because the network changed (self.interfaces is then current).
 
     With local=True, announcements are listened for on every local interface.
     """
 
-    def __init__(self, targets=(), on_event=None, interval_s=DISCOVERY_INTERVAL_S, local=True):
+    def __init__(self, targets=(), on_event=None, interval_s=DISCOVERY_INTERVAL_S, local=True, on_network=None):
         self.targets = list(dict.fromkeys(targets))  # --target addresses
         self.local = local
         self.interfaces = []           # interfaces listened on, once started
         self.interval_s = interval_s   # pause between the end of one round and the next
         self.on_event = on_event or (lambda *args: None)
+        self.on_network = on_network or (lambda: None)
         self.lock = threading.Lock()
         self.devices = {}       # ip -> merged status
         self.seen_time = {}     # ip -> monotonic time last seen
         self.seen_round = {}    # ip -> round last seen in
         self.numbers = {}       # ip -> number (kept when a device goes away)
         self.announcing = {}    # ip -> True if its announcements carry its status, False if not
-        self.rounds = 0         # rounds completed (polled and paused after)
-        self._sock = None
+        self.rounds = 0         # rounds completed (sent and paused after)
+        self._status_sock = None  # sends getStatus and receives the replies
+        self._sock = None       # the announcement listener, if open
+        self._sock_lock = threading.Lock()
+        self._network = None    # network_state() when last bound
         self._stop = threading.Event()
 
     def start(self):
+        # Bound to any address on a port of its own: replies come back to it
+        # whichever interface reached the device, before and after network
+        # changes.
+        self._status_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._status_sock.bind(("", 0))
+        threading.Thread(target=self._receive_status, daemon=True).start()
         if self.local:
+            self._network = network_state()
             try:
-                interfaces = local_interfaces()
-            except (OSError, AttributeError, ValueError) as exc:
-                logging.warning("Cannot list network interfaces (%s); listening on the default one", exc)
-                interfaces = []
-            if not interfaces:
-                interfaces = [(None, "0.0.0.0", None)]
-            self._sock, self.interfaces = open_announce_listener(interfaces)
-            threading.Thread(target=self._receive, daemon=True).start()
+                self._bind(initial=True)
+            except RuntimeError:
+                self._status_sock.close()
+                raise
         threading.Thread(target=self._poll, daemon=True).start()
+
+    def _bind(self, initial=False):
+        """Open the announcement listener for the network as it is now,
+        replacing any open one (the new one joins the group before the old one
+        closes, so no announcement is missed). Re-run when the network changes.
+
+        A listener that can't be opened stops start() (initial=True); later it
+        is logged, and tried again when the network next changes. With no
+        network at all there is nothing to listen on until one connects.
+        """
+        interfaces = listen_interfaces()
+        sock, joined = None, []
+        if interfaces:
+            try:
+                sock, joined = open_announce_listener(interfaces)
+            except RuntimeError as exc:
+                if initial:
+                    raise
+                logging.warning("%s", exc)
+        with self._sock_lock:
+            old, self._sock = self._sock, sock
+            if sock is not None:
+                if self._stop.is_set():
+                    sock.close()
+                else:
+                    threading.Thread(target=self._receive, args=(sock,), daemon=True).start()
+        if old is not None:
+            old.close()
+        self.interfaces = joined
 
     def stop(self):
         self._stop.set()
-        if self._sock is not None:
-            self._sock.close()
+        if self._status_sock is not None:
+            self._status_sock.close()
+        with self._sock_lock:
+            if self._sock is not None:
+                self._sock.close()
 
     def snapshot(self):
         """[(number, info), ...] of current devices, in number order."""
@@ -333,12 +374,12 @@ class Discovery:
                 return info
         return None
 
-    def _receive(self):
+    def _receive(self, sock):
         while not self._stop.is_set():
             try:
-                data, (addr, _) = self._sock.recvfrom(65535)
+                data, (addr, _) = sock.recvfrom(65535)
             except OSError:
-                return  # socket closed by stop()
+                return  # socket closed: by stop(), or replaced by _bind()
             info = parse_status(data)
             logging.debug("Announcement <- %s: %r", addr, data)
             if info is not None and info.get("NAME") is not None:
@@ -352,83 +393,67 @@ class Discovery:
                     first = addr not in self.announcing
                     self.announcing.setdefault(addr, False)
                 if first:
-                    logging.info("Announcement from %s without status: polling it with getStatus", addr)
-                    threading.Thread(target=self._poll_one, args=(addr,), daemon=True).start()
+                    logging.info("Announcement from %s without status: asking it with getStatus", addr)
+                    self._send_status(addr)
                 elif addr in self.devices:
                     self._update(addr, {})
 
+    def _receive_status(self):
+        while not self._stop.is_set():
+            try:
+                data, (addr, _) = self._status_sock.recvfrom(65535)
+            except OSError:
+                return  # socket closed by stop()
+            info = parse_status(data)
+            if info is None:
+                logging.debug("getStatus %s: not an N-Series reply: %r", addr, data[:80])
+            else:
+                self._update(addr, info)
+
+    def _send_status(self, ip):
+        try:
+            self._status_sock.sendto(STATUS_REQUEST, (ip, STATUS_PORT))
+        except OSError as exc:
+            # Common for unused addresses in a range ("host is down").
+            logging.debug("getStatus to %s failed: %s", ip, exc)
+
     def _poll(self):
         while not self._stop.is_set():
-            # Devices whose announcements carry their status aren't polled,
-            # to leave port 50002 free for control systems.
+            if self.local:
+                network = network_state()
+                if network != self._network:
+                    self._network = network
+                    logging.info("Network changed: re-opening the announcement listener")
+                    self._bind()
+                    self.on_network()
+            # Devices whose announcements carry their status aren't asked:
+            # they are seen with every announcement.
             with self.lock:
                 extra = [ip for ip, full in self.announcing.items() if not full]
                 skip = {ip for ip, full in self.announcing.items() if full}
-            addresses = [ip for ip in dict.fromkeys(self.targets + extra) if ip not in skip]
-            self._poll_round(addresses)
+            for sent, ip in enumerate(ip for ip in dict.fromkeys(self.targets + extra) if ip not in skip):
+                if self._stop.is_set():
+                    return
+                if sent and sent % SEND_BURST == 0:
+                    time.sleep(SEND_PAUSE_S)
+                self._send_status(ip)
+            # Pause after the whole round has been sent; replies arrive meanwhile.
             self._stop.wait(self.interval_s)
             if self._stop.is_set():
                 return
             self.rounds += 1
             self._expire()
 
-    def _poll_round(self, addresses):
-        """getStatus every address, POLL_WORKERS at a time, and wait for all.
-        The workers are daemon threads (not a ThreadPoolExecutor, whose threads
-        Python waits for at exit), so quitting doesn't wait for connections
-        still timing out."""
-        pending = iter(addresses)
-        pending_lock = threading.Lock()
-
-        def work():
-            while not self._stop.is_set():
-                with pending_lock:
-                    ip = next(pending, None)
-                if ip is None:
-                    return
-                self._poll_one(ip)
-
-        workers = [threading.Thread(target=work, daemon=True) for _ in range(min(POLL_WORKERS, len(addresses)))]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join()
-
-    def _poll_one(self, ip):
-        if self._stop.is_set():
-            return
-        try:
-            info = get_status(ip)
-        except ConnectionRefusedError:
-            # A known device refusing has its port taken by another
-            # connection (or has stopped serving it): shown as busy, but not
-            # counted as seen, so it is reported disconnected if this lasts.
-            # For an unknown address this means nothing.
-            with self.lock:
-                known = ip in self.devices
-            if known:
-                self._update(ip, {"busy": True}, seen=False)
-            return
-        except (OSError, ValueError) as exc:
-            logging.debug("getStatus %s failed: %s", ip, exc)
-            return
-        if info is None:
-            logging.debug("getStatus %s: not an N-Series reply", ip)
-            return
-        info["busy"] = False
-        self._update(ip, info)
-
-    def _update(self, ip, info, seen=True):
+    def _update(self, ip, info):
         # A field that was missing or empty and is now filled in counts as a
         # change, as does a changed value; a reply that leaves a field out
-        # changes nothing. Nothing is reported once stopped: polls still in
-        # flight when the user quits finish quietly.
+        # changes nothing. Nothing is reported once stopped: replies still
+        # arriving when the user quits are dropped quietly.
         with self.lock:
             if self._stop.is_set():
                 return
-            if seen:
-                self.seen_time[ip] = time.monotonic()
-                self.seen_round[ip] = self.rounds
+            self.seen_time[ip] = time.monotonic()
+            self.seen_round[ip] = self.rounds
             new = ip not in self.devices
             old = self.devices.setdefault(ip, {"ip": ip})
             changes = {
@@ -529,33 +554,61 @@ class Console:
                 self.held.clear()
 
 
-# Same layout as format_line(): mark, number, then the device columns. Name
-# is cut at 31 characters (N-Series names can be up to 255). The last column
-# (notes, see format_line) has no heading.
-LOG_HEADER = (
-    f"{' '} {'#':>3}  {'IP Address':<15} "
-    f"{'Name':<31} {'Model':<10} {'Type':<8} {'MAC Address':<17} {'Serial Number':<18} "
-    f"{'Firmware':<12} {'IP Mode':<8} Stream"
-)
+# The device columns, in their default order: the name --columns takes, then
+# the heading, the width and the info field shown. A longer value isn't cut:
+# it pushes the rest of its line along (N-Series names can be up to 255
+# characters).
+COLUMNS = {
+    "ip": ("IP Address", 15, "ip"),
+    "name": ("Name", 31, "NAME"),
+    "model": ("Model", 10, "model"),
+    "type": ("Type", 8, "type"),
+    "mac": ("MAC Address", 17, "MAC"),
+    "serial": ("Serial Number", 18, "serial"),
+    "firmware": ("Firmware", 12, "firmware"),
+    "ipmode": ("IP Mode", 8, "IPMODE"),
+    "stream": ("Stream", 6, "STREAM"),
+    "playmode": ("Play Mode", 9, "PLAYMODE"),
+}
+# On screen Type and IP Mode are left out unless --columns asks for them, to
+# save width; the log file has every column.
+SCREEN_COLUMNS = tuple(c for c in COLUMNS if c not in ("type", "ipmode"))
 
 
-def format_line(mark, number, d):
+def _row(mark, number, values, columns):
+    cells = [f"{mark} {number:>3} "]
+    cells += [f"{value:<{COLUMNS[c][1]}}" for c, value in zip(columns, values)]
+    return " ".join(cells).rstrip()
+
+
+def format_header(columns=tuple(COLUMNS)):
+    """The heading line for format_line()'s columns."""
+    return _row(" ", "#", [COLUMNS[c][0] for c in columns], columns)
+
+
+# The heading of the log file's lines (every column). With --timestamps,
+# TIME_HEADER goes in front (see format_event).
+LOG_HEADER = format_header()
+
+
+def format_line(mark, number, d, columns=tuple(COLUMNS)):
     """One output line: + (discovered) / ~ (changed) / - (disconnected), then the
-    device. Missing or empty fields show as "-". Firmware is rel, else SWVER, IP Mode is
-    IPMODE (DHCP, Static or Auto IP), Stream is STREAM (the stream an encoder
-    sends, or a decoder receives). The last column holds notes: "port busy"
-    when the device refused getStatus because port 50002 was in use.
+    device's columns (all by default; see COLUMNS). Missing or empty fields
+    show as "-". Firmware is rel, else SWVER, IP Mode is IPMODE (DHCP, Static
+    or Auto IP), Stream is STREAM (the stream an encoder sends, or a decoder
+    receives), Play Mode is PLAYMODE (e.g. live or local).
     """
-    def field(key):
-        return d.get(key) or "-"
+    values = [d.get(COLUMNS[c][2]) or "-" for c in columns]
+    return _row(mark, number, values, columns)
 
-    notes = "port busy" if d.get("busy") else ""
-    return (
-        f"{mark} {number:>3}  {field('ip'):<15} "
-        f"{field('NAME'):<31.31} {field('model'):<10.10} {field('type'):<8.8} "
-        f"{field('MAC'):<17} {field('serial'):<18.18} {field('firmware'):<12.12} "
-        f"{field('IPMODE'):<8.8} {field('STREAM'):<6} {notes}"
-    ).rstrip()
+
+def fit(line, wrap=False):
+    """line cut at the terminal's width, so it doesn't wrap, ending in "…"
+    where it was cut. Unchanged with wrap, or when output isn't a terminal."""
+    if wrap or not sys.stdout.isatty():
+        return line
+    width = shutil.get_terminal_size().columns - 1  # a full line wraps on some consoles
+    return line if len(line) <= width else line[:width - 1] + "…"
 
 
 # --timestamps: live event lines start with the date and time, in the log
@@ -571,16 +624,17 @@ def timestamp():
     return f"{now:%Y-%m-%d %H:%M:%S},{now.microsecond // 1000:03d}"
 
 
-def format_event(kind, number, info, changes, timestamps=False):
-    line = format_line(kind, number, info)
+def format_event(kind, number, info, changes, timestamps=False, columns=tuple(COLUMNS)):
+    line = format_line(kind, number, info, columns)
     return f"{timestamp()} {line}" if timestamps else line
 
 
-def print_list(rows, timestamps=False):
+def print_list(rows, timestamps=False, columns=SCREEN_COLUMNS, wrap=False):
     """Current devices, without a +/- mark."""
-    print(f"\n{TIME_HEADER if timestamps else ''}{LOG_HEADER}")
+    time_header, time_blank = (TIME_HEADER, TIME_BLANK) if timestamps else ("", "")
+    print("\n" + fit(time_header + format_header(columns), wrap))
     for number, d in rows:
-        print(f"{TIME_BLANK if timestamps else ''}{format_line(' ', number, d)}")
+        print(fit(time_blank + format_line(" ", number, d, columns), wrap))
 
 
 # ----------------------------------------------------------------------
@@ -621,7 +675,7 @@ def expand_addresses(spec):
 def scope_lines(discovery, target_specs=()):
     """What is being discovered: local interfaces, --target addresses, interval."""
     if discovery.local:
-        local = ", ".join(describe_interface(*i) for i in discovery.interfaces)
+        local = ", ".join(describe_interface(*i) for i in discovery.interfaces) or "no network connection"
         local = f"announcements to {ANNOUNCE_GROUP}:{ANNOUNCE_PORT} on {local}"
     else:
         local = "off (--no-local)"
@@ -630,23 +684,32 @@ def scope_lines(discovery, target_specs=()):
         count = len(discovery.targets)
         lines.append(
             f"  Targets:   {', '.join(target_specs)} ({count:,} address{'es' if count != 1 else ''}, "
-            f"getStatus on TCP {API_PORT})"
+            f"getStatus on UDP {STATUS_PORT})"
         )
     lines.append(f"  Interval:  {discovery.interval_s:g}s between rounds")
     return lines
 
 
-def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, timestamps=False):
+def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, timestamps=False,
+                columns=SCREEN_COLUMNS, wrap=False):
     """Discover in the background, logging devices as they are discovered (+),
     change (~) or are disconnected (-). Enter lists the devices currently
-    responding. Returns on Ctrl+C.
+    responding. With timestamps, each event line starts with the time.
+    columns are the device columns shown; long lines are cut at the window
+    edge unless wrap. Returns on Ctrl+C.
     """
     console = Console()
+
+    def network_changed():
+        line = "Network changed: " + scope_lines(discovery)[1].strip()
+        console.notice(f"{timestamp()} {line}" if timestamps else line)
+
     discovery = Discovery(
         targets,
-        on_event=lambda *event: console.notice(format_event(*event, timestamps=timestamps)),
+        on_event=lambda *event: console.notice(fit(format_event(*event, timestamps, columns), wrap)),
         interval_s=interval_s,
         local=local,
+        on_network=network_changed,
     )
 
     try:
@@ -660,14 +723,14 @@ def interactive(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), lo
         with console.lock:
             print("\n".join(scope_lines(discovery, target_specs)))
             print("Enter to list devices, Ctrl+C to quit")
-            print_list([], timestamps)
+            print_list([], timestamps, columns, wrap)
             sys.stdout.flush()
         console.set_quiet(False)  # prints anything discovered meanwhile
 
         while True:
             console.input()
             with console.lock:
-                print_list(discovery.snapshot(), timestamps)
+                print_list(discovery.snapshot(), timestamps, columns, wrap)
 
     except (KeyboardInterrupt, EOFError):
         # Stop first, so no device line can follow "Quit.".
@@ -696,25 +759,65 @@ def discover_once(targets=(), interval_s=DISCOVERY_INTERVAL_S, local=True, on_st
         discovery.stop()
 
 
-def list_once(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True):
+def list_once(targets=(), interval_s=DISCOVERY_INTERVAL_S, target_specs=(), local=True, columns=SCREEN_COLUMNS,
+              wrap=False):
     """--list: print what is being discovered, then the devices found. Returns them."""
     rows = discover_once(
         targets, interval_s, local,
         on_start=lambda discovery: print("\n".join(scope_lines(discovery, target_specs)), flush=True),
     )
-    print_list(rows)
+    print_list(rows, columns=columns, wrap=wrap)
     return rows
 
 
-def setup_logging(name="svsidiscover"):
-    LOG_DIR.mkdir(exist_ok=True)
-    log_file = LOG_DIR / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
-    logging.basicConfig(
-        filename=log_file,
-        encoding="utf-8",
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
+class LogFileHandler(logging.FileHandler):
+    """A log file that survives its volume becoming unavailable (e.g. a network
+    or removable drive): records that can't be written are dropped without
+    an error, the file is reopened with the next record, and a warning then
+    says from when records are missing. Closing it at exit never raises."""
+
+    def __init__(self, path):
+        super().__init__(path, encoding="utf-8", delay=True)
+        self.unavailable = None  # when writing first failed, until it works again
+
+    def emit(self, record):
+        try:
+            super().emit(record)  # write errors go to handleError; opening errors raise
+        except Exception:
+            self.handleError(record)
+            return
+        if self.unavailable is not None and self.stream is not None:
+            since, self.unavailable = self.unavailable, None
+            self.emit(logging.makeLogRecord({
+                "levelno": logging.WARNING, "levelname": "WARNING",
+                "msg": f"Log file was unavailable from {since:%Y-%m-%d %H:%M:%S}: records until now are missing",
+            }))
+
+    def handleError(self, record):
+        if self.unavailable is None:
+            self.unavailable = datetime.now()
+        stream, self.stream = self.stream, None  # reopened by the next record
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def close(self):
+        try:
+            super().close()
+        except (OSError, KeyboardInterrupt):  # unavailable, or Ctrl+C while a write hangs
+            pass
+
+
+def setup_logging(name="svsidiscover", log_dir=LOG_DIR):
+    """Log to a new file in log_dir (default logs/ next to this script). Returns its path."""
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
+    handler = LogFileHandler(log_file)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     return log_file
 
 
@@ -730,7 +833,7 @@ def main():
         action="append",
         default=[],
         metavar="ADDRS",
-        help=f"addresses to ask for their status with getStatus on TCP {API_PORT}, besides listening for "
+        help=f"addresses to ask for their status with getStatus on UDP {STATUS_PORT}, besides listening for "
              "announcements on the local networks: an IP (172.16.2.12), a range "
              "(172.16.3.1-254 or 172.16.3.1-172.16.4.254) or a subnet (172.16.3.0/24). "
              "Comma-separated and/or repeatable.",
@@ -753,12 +856,36 @@ def main():
         action="store_true",
         help="start each live event line (+, ~, -) with the date and time, as in the log file",
     )
+    p.add_argument(
+        "--columns",
+        default=",".join(SCREEN_COLUMNS),
+        metavar="LIST",
+        help=f"the device columns to show, comma-separated, in that order: any of {', '.join(COLUMNS)} "
+             f"(default: all but type and ipmode). The log file always has every column.",
+    )
+    p.add_argument(
+        "--wrap",
+        action="store_true",
+        help="let lines wider than the window wrap, instead of cutting them at its edge",
+    )
+    p.add_argument(
+        "--log",
+        nargs="?",
+        const=LOG_DIR,
+        metavar="DIR",
+        help="also write a log file, with every event and what discovery did, in DIR "
+             "(default: logs/ next to svsidiscover.py); without --log nothing is written",
+    )
     args = p.parse_args()
 
     if args.list and args.timestamps:
         p.error("--timestamps applies to live output, not --list")
     if args.interval < 1:
         p.error("--interval must be at least 1 second")
+    columns = tuple(filter(None, (c.strip().lower() for c in args.columns.split(","))))
+    unknown = [c for c in columns if c not in COLUMNS]
+    if unknown or not columns:
+        p.error(f"--columns: unknown {', '.join(unknown) or 'empty list'}; choose from {', '.join(COLUMNS)}")
 
     try:
         targets = list(dict.fromkeys(a for spec in args.target for a in expand_addresses(spec)))
@@ -770,19 +897,23 @@ def main():
         p.error("--no-local needs --target")
 
     local = not args.no_local
-    log_file = setup_logging()
+    if args.log:
+        log_file = setup_logging(log_dir=args.log)
+    else:
+        log_file = None
+        logging.getLogger().addHandler(logging.NullHandler())  # nothing logged, not even to the screen
     logging.info(
         "Discovery: %s%d target addresses, interval %gs",
         "announcements + " if local else "", len(targets), args.interval,
     )
 
     if args.list:
-        list_once(targets, args.interval, args.target, local)
-        return 0
-
-    interactive(targets, interval_s=args.interval, target_specs=args.target, local=local,
-                timestamps=args.timestamps)
-    print(f"Log: {log_file}")
+        list_once(targets, args.interval, args.target, local, columns=columns, wrap=args.wrap)
+    else:
+        interactive(targets, interval_s=args.interval, target_specs=args.target, local=local,
+                    timestamps=args.timestamps, columns=columns, wrap=args.wrap)
+    if log_file:
+        print(f"Log: {log_file}")
     return 0
 
 
