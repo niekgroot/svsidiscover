@@ -43,6 +43,7 @@ Usage:
   python3 svsidiscover.py --target 172.16.3.0/24 --no-local     # remote site only
   python3 svsidiscover.py --columns ip,name,model,stream        # fewer columns, for a narrow window
   python3 svsidiscover.py --log                 # also write a log file, under logs/ here
+  python3 svsidiscover.py --install       # then type svsidiscover in any terminal
 """
 
 import argparse
@@ -50,6 +51,7 @@ import ctypes
 import ctypes.util
 import ipaddress
 import logging
+import os
 import re
 import shutil
 import socket
@@ -821,6 +823,102 @@ def setup_logging(name="svsidiscover", log_dir=LOG_DIR):
     return log_file
 
 
+# ----------------------------------------------------------------------
+# --install / --uninstall: run the tool by name from any terminal
+# ----------------------------------------------------------------------
+
+
+def bin_dir():
+    """Where --install puts the command: $XDG_BIN_HOME if set, else
+    ~/.local/bin (%USERPROFILE%\\.local\\bin on Windows), as pipx and uv do."""
+    return Path(os.environ.get("XDG_BIN_HOME") or Path.home() / ".local" / "bin")
+
+
+def _on_path(folder):
+    def norm(path):
+        return os.path.normcase(os.path.normpath(os.path.expandvars(os.path.expanduser(path))))
+    return norm(str(folder)) in {norm(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p}
+
+
+def _command_file(script, folder):
+    """The command --install makes, and whether a file there is one it made:
+    a .cmd file on Windows, a link to the script elsewhere."""
+    if sys.platform == "win32":
+        command = folder / f"{script.stem}.cmd"
+        ours = command.is_file() and command.read_text(errors="replace").startswith(f"@rem {script.name} --install")
+    else:
+        command = folder / script.stem
+        ours = command.is_symlink() and Path(os.readlink(command)).name == script.name
+    return command, ours
+
+
+def _add_to_user_path(folder):
+    """Windows: add folder to the user's PATH (HKCU\\Environment), for
+    terminals opened from now on."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                        winreg.KEY_READ | winreg.KEY_WRITE) as key:
+        try:
+            value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            value, kind = "", winreg.REG_EXPAND_SZ
+        entries = [e for e in value.split(";") if e]
+        winreg.SetValueEx(key, "Path", 0, kind, ";".join(entries + [str(folder)]))
+    # Tell Explorer, so terminals it starts get the new PATH.
+    result = ctypes.c_ulong()
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, ctypes.byref(result))
+
+
+def install():
+    """--install: make the tool a command, run by its name (and completed by
+    Tab) in any terminal. The command runs this script where it is now: after
+    moving it, run --install again."""
+    script = Path(__file__).resolve()
+    folder = bin_dir()
+    command, ours = _command_file(script, folder)
+    if (command.exists() or command.is_symlink()) and not ours:
+        print(f"{command} already exists and wasn't made by --install: left as it is")
+        return 1
+    folder.mkdir(parents=True, exist_ok=True)
+    if command.is_symlink() or command.exists():
+        command.unlink()
+    if sys.platform == "win32":
+        # The py launcher runs the newest Python 3; without it, the Python
+        # running this. (Ctrl+C in a .cmd command asks "Terminate batch job
+        # (Y/N)?" once the tool has quit: either answer is fine.)
+        python = "py -3" if shutil.which("py") else f'"{sys.executable}"'
+        command.write_text(f'@rem {script.name} --install\r\n@{python} "{script}" %*\r\n', encoding="oem")
+    else:
+        script.chmod(script.stat().st_mode | 0o111)  # e.g. lost when downloaded as a zip
+        command.symlink_to(script)
+    print(f"Installed {script.stem}: {command} runs {script}")
+
+    if _on_path(folder):
+        print(f"Open a new terminal and type {script.stem}.")
+    elif sys.platform == "win32":
+        _add_to_user_path(folder)
+        print(f"Added {folder} to your PATH. Open a new terminal and type {script.stem}.")
+    else:
+        startup = {"zsh": "~/.zshrc", "bash": "~/.bash_profile" if sys.platform == "darwin" else "~/.bashrc"}
+        shell = Path(os.environ.get("SHELL", "")).name
+        shown = str(folder).replace(str(Path.home()), "$HOME", 1)
+        print(f"{folder} is not on your PATH yet. Add it, then open a new terminal and type {script.stem}:")
+        print(f"  echo 'export PATH=\"{shown}:$PATH\"' >> {startup.get(shell, '<your shell startup file>')}")
+    return 0
+
+
+def uninstall():
+    """--uninstall: remove the command --install made. PATH is left as it is."""
+    script = Path(__file__).resolve()
+    command, ours = _command_file(script, bin_dir())
+    if not ours:
+        print(f"{command}: no command made by --install")
+        return 1
+    command.unlink()
+    print(f"Removed {command}")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description="AMX SVSI N-Series discovery tool")
     p.add_argument(
@@ -876,7 +974,19 @@ def main():
         help="also write a log file, with every event and what discovery did, in DIR "
              "(default: logs/ next to svsidiscover.py); without --log nothing is written",
     )
+    p.add_argument(
+        "--install",
+        action="store_true",
+        help=f"make svsidiscover a command you can run by name from any terminal: adds it to {bin_dir()}, "
+             "then exits",
+    )
+    p.add_argument("--uninstall", action="store_true", help="remove the command --install made, then exit")
     args = p.parse_args()
+
+    if args.install:
+        return install()
+    if args.uninstall:
+        return uninstall()
 
     if args.list and args.timestamps:
         p.error("--timestamps applies to live output, not --list")
