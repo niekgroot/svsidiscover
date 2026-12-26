@@ -871,7 +871,7 @@ def main():
     p.add_argument(
         "--log",
         nargs="?",
-        const=LOG_DIR,
+        const=Path(__file__).resolve().parent / "logs",  # the script's own folder, also when run through a link
         metavar="DIR",
         help="also write a log file, with every event and what discovery did, in DIR "
              "(default: logs/ next to svsidiscover.py); without --log nothing is written",
