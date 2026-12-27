@@ -145,7 +145,7 @@ If a device does not appear, check that:
 - Python is allowed through the firewall. Announcements arrive as incoming UDP on port 50019, and replies to `getStatus` as incoming UDP from port 50001; allow the prompt from macOS or Windows Defender Firewall if one appears;
 - for a target, UDP port 50001 is not blocked between the computer and the device.
 
-To keep a log, add `--log`: each run then writes a new log file under `logs.nosync/` next to `svsidiscover.py` (the `.nosync` ending keeps it out of iCloud Drive on a Mac; on Windows and Linux it is an ordinary folder), for example `logs.nosync/svsidiscover-20261215-113523.log`, or in the directory you give, as in `--log ~/svsi-logs`. Its path is shown on the last line when the tool exits. It records every event with its date and time, all columns and the changes, and the network connections listened on. If the drive the log is on becomes unavailable while the tool runs, the tool keeps running; once the drive is back, the log notes from when records are missing.
+To keep a log, add `--log`: each run then writes a new log file under `logs/` next to `svsidiscover.py`, for example `logs/svsidiscover-20261215-113523.log`, or in the directory you give, as in `--log ~/svsi-logs`. Its path is shown on the last line when the tool exits. It records every event with its date and time, all columns and the changes, and the network connections listened on. If the drive the log is on becomes unavailable while the tool runs, the tool keeps running; once the drive is back, the log notes from when records are missing.
 
 ## Options
 
@@ -158,6 +158,6 @@ To keep a log, add `--log`: each run then writes a new log file under `logs.nosy
 | `--timestamps` | Start each live `+`, `~` and `-` line with the date and time, in the same format as the log file. Not with `--list` |
 | `--columns LIST` | The columns to show, comma-separated, in that order: any of `ip`, `name`, `model`, `type`, `mac`, `serial`, `firmware`, `ipmode`, `stream`, `playmode` (default: all but `type` and `ipmode`) |
 | `--wrap` | Let lines wider than the window wrap, instead of cutting them at its edge |
-| `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs.nosync/` next to `svsidiscover.py`). Without it, nothing is written |
+| `--log [DIR]` | Also write a log file of every event and what discovery did, in `DIR` (default `logs/` next to `svsidiscover.py`). Without it, nothing is written |
 | `--install` | Make `svsidiscover` a command you can run by name from any terminal (see [Running it from any terminal](#running-it-from-any-terminal)), then exit |
 | `--uninstall` | Remove the command `--install` made, then exit |
