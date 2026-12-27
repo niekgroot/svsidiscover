@@ -42,7 +42,7 @@ Usage:
   python3 svsidiscover.py --target 172.16.3.0/24 --interval 30  # larger systems
   python3 svsidiscover.py --target 172.16.3.0/24 --no-local     # remote site only
   python3 svsidiscover.py --columns ip,name,model,stream        # fewer columns, for a narrow window
-  python3 svsidiscover.py --log                 # also write a log file, under logs/ here
+  python3 svsidiscover.py --log                 # also write a log file, under logs.nosync/ here
   python3 svsidiscover.py --install       # then type svsidiscover in any terminal
 """
 
@@ -97,7 +97,7 @@ MAX_TARGETS = 65536
 # Fields reported as changes ("~" notices).
 WATCHED_FIELDS = ("NAME", "model", "type", "MAC", "serial", "firmware", "IPMODE", "STREAM", "PLAYMODE")
 
-LOG_DIR = Path(__file__).parent / "logs"
+LOG_DIR = Path(__file__).parent / "logs.nosync"
 
 
 # ----------------------------------------------------------------------
@@ -813,7 +813,7 @@ class LogFileHandler(logging.FileHandler):
 
 
 def setup_logging(name="svsidiscover", log_dir=LOG_DIR):
-    """Log to a new file in log_dir (default logs/ next to this script). Returns its path."""
+    """Log to a new file in log_dir (default logs.nosync/ next to this script). Returns its path."""
     log_dir = Path(log_dir)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"{name}-{datetime.now():%Y%m%d-%H%M%S}.log"
@@ -969,10 +969,10 @@ def main():
     p.add_argument(
         "--log",
         nargs="?",
-        const=Path(__file__).resolve().parent / "logs",  # the script's own folder, also when run through a link
+        const=Path(__file__).resolve().parent / "logs.nosync",  # the script's own folder, also when run through a link
         metavar="DIR",
         help="also write a log file, with every event and what discovery did, in DIR "
-             "(default: logs/ next to svsidiscover.py); without --log nothing is written",
+             "(default: logs.nosync/ next to svsidiscover.py); without --log nothing is written",
     )
     p.add_argument(
         "--install",
